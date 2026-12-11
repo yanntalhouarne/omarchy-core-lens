@@ -36,6 +36,17 @@ Item {
   }
   readonly property real calmOpacity: (quietMode && !hovered && !anyElevated) ? 0.68 : 1.0
 
+  // The Repeaters below use the item count as their model, not the items array. A new
+  // array arrives with every sample; as a model it made the Repeater destroy and rebuild
+  // every slot, and each rebuilt RingGauge/SparkCanvas starts as a blank Canvas until its
+  // first paint, so the bar flickered on every refresh. With the count as model the slots
+  // stay and only their bindings update (the rings also get their 220 ms value animation).
+  readonly property var placeholderItem: ({ id: "", glyph: "", shortText: "", compactText: "", fill: 0, severity: "normal" })
+  function itemAt(i) {
+    var arr = Array.isArray(items) ? items : []
+    return (i >= 0 && i < arr.length && arr[i]) ? arr[i] : placeholderItem
+  }
+
   implicitWidth: vertical ? verticalCol.implicitWidth : horizontalRow.implicitWidth
   implicitHeight: vertical ? verticalCol.implicitHeight : horizontalRow.implicitHeight
 
@@ -96,12 +107,12 @@ Item {
     Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
 
     Repeater {
-      model: root.items
+      model: Array.isArray(root.items) ? root.items.length : 0
 
       delegate: Row {
         id: hSlot
-        required property var modelData
         required property int index
+        readonly property var modelData: root.itemAt(index)
 
         readonly property color tint: root.metricColor(modelData)
         readonly property color trackCol: Qt.rgba(root.foregroundColor.r, root.foregroundColor.g, root.foregroundColor.b, 0.20)
@@ -315,10 +326,11 @@ Item {
     opacity: root.calmOpacity
 
     Repeater {
-      model: root.items
+      model: Array.isArray(root.items) ? root.items.length : 0
       delegate: Column {
         id: vSlot
-        required property var modelData
+        required property int index
+        readonly property var modelData: root.itemAt(index)
         readonly property color tint: root.metricColor(modelData)
         readonly property color trackCol: Qt.rgba(root.foregroundColor.r, root.foregroundColor.g, root.foregroundColor.b, 0.20)
         readonly property color valCol: modelData.severity === "crit"
