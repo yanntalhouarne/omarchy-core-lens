@@ -69,17 +69,21 @@ class CoreMonitorTest(unittest.TestCase):
             (proc / "net" / "dev").write_text("Inter-|\n face |\n  lo: 10 0 0 0 0 0 0 0 10 0 0 0 0 0 0 0\n  wlan0: 50000 0 0 0 0 0 0 0 10000 0 0 0 0 0 0 0\n")
             (proc / "diskstats").write_text(" 259 0 nvme0n1 10 0 200 0 10 0 400 0 0 0 0\n")
 
-            # Two Chromium processes + one Firefox process
-            def make_stat(pid: int, name: str, utime: int, stime: int, rss: int) -> str:
+            # Two Chromium processes (parent + child GPU helper) + one Firefox process
+            def make_stat(pid: int, name: str, utime: int, stime: int, rss: int, ppid: int = 1) -> str:
                 fields = ["0"] * 22
-                fields[11] = str(utime)
-                fields[12] = str(stime)
-                fields[21] = str(rss)
+                fields[0] = str(ppid)
+                fields[10] = str(utime)
+                fields[11] = str(stime)
+                fields[20] = str(rss)
                 return f"{pid} ({name}) S " + " ".join(fields) + "\n"
 
-            (proc / "101" / "stat").write_text(make_stat(101, "chromium", 10, 5, 50000))
-            (proc / "102" / "stat").write_text(make_stat(102, "chromium-gpu", 20, 5, 30000))
-            (proc / "201" / "stat").write_text(make_stat(201, "firefox", 5, 5, 40000))
+            (proc / "101" / "stat").write_text(make_stat(101, "chromium", 10, 5, 50000, ppid=1))
+            (proc / "101" / "cmdline").write_bytes(b"/usr/bin/chromium\x00")
+            (proc / "102" / "stat").write_text(make_stat(102, "chromium-gpu", 20, 5, 30000, ppid=101))
+            (proc / "102" / "cmdline").write_bytes(b"/usr/bin/chromium\x00--type=gpu-process\x00")
+            (proc / "201" / "stat").write_text(make_stat(201, "firefox", 5, 5, 40000, ppid=1))
+            (proc / "201" / "cmdline").write_bytes(b"/usr/bin/firefox\x00")
 
             # Synthetic hwmon + battery + amdgpu
             hw0 = sysfs / "class" / "hwmon" / "hwmon0"
@@ -106,9 +110,9 @@ class CoreMonitorTest(unittest.TestCase):
 
             # Advance ticks for second sample
             (proc / "stat").write_text("cpu 160 0 140 900 0 0 0 0 0 0\ncpu0 160 0 140 900 0 0 0 0 0 0\n")
-            (proc / "101" / "stat").write_text(make_stat(101, "chromium", 40, 15, 50000))
-            (proc / "102" / "stat").write_text(make_stat(102, "chromium-gpu", 50, 15, 30000))
-            (proc / "201" / "stat").write_text(make_stat(201, "firefox", 15, 10, 40000))
+            (proc / "101" / "stat").write_text(make_stat(101, "chromium", 40, 15, 50000, ppid=1))
+            (proc / "102" / "stat").write_text(make_stat(102, "chromium-gpu", 50, 15, 30000, ppid=101))
+            (proc / "201" / "stat").write_text(make_stat(201, "firefox", 15, 10, 40000, ppid=1))
             snap = col.sample("open", {"cpu", "ram", "gpu", "temp", "net", "disk", "power"})
 
             self.assertTrue(snap["ok"])
@@ -290,6 +294,59 @@ class CoreMonitorTest(unittest.TestCase):
             )
             self.assertTrue(res_force["ok"])
             self.assertEqual(signaled_calls, [(4001, 9)])
+
+    def test_instance_tree_grouping_never_merges_unrelated_same_label_instances(self) -> None:
+        my_uid = os.getuid()
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+
+            def add_proc(pid: int, ppid: int, comm: str, args: list[str], rss_pages: int = 2000) -> None:
+                d = proc / str(pid)
+                d.mkdir(parents=True, exist_ok=True)
+                rest = ["0"] * 22
+                rest[0] = "S"
+                rest[1] = str(ppid)
+                rest[11] = "10"
+                rest[12] = "5"
+                rest[19] = str(pid * 10)
+                rest[21] = str(rss_pages)
+                (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(rest) + "\n")
+                (d / "status").write_text(f"Name:\t{comm}\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n")
+                (d / "cmdline").write_bytes(b"\x00".join(a.encode() for a in args) + b"\x00")
+                (d / "cgroup").write_text("0::/user.slice/user-1000.slice/app.slice/app-test.scope\n")
+
+            # Two independent Chrome profiles under systemd user (ppid=1)
+            add_proc(2001, 1, "chrome", ["/opt/google/chrome/chrome", "--user-data-dir=/tmp/work", "--token=secret123"])
+            add_proc(2002, 2001, "chrome", ["/opt/google/chrome/chrome", "--type=renderer"])
+            add_proc(3001, 1, "chrome", ["/opt/google/chrome/chrome", "--user-data-dir=/tmp/personal"])
+
+            # Two independent Python projects under different shells
+            add_proc(4001, 1, "python3", ["/usr/bin/python3", "project_a/server.py"])
+            add_proc(4002, 1, "python3", ["/usr/bin/python3", "project_b/worker.py"])
+
+            data, _ = CM.collect_processes(str(proc), {}, 100, 4, 4096)
+            grouped = data["groupedByMem"]
+            by_pid = {g["pid"]: g for g in grouped}
+
+            # Profile 1 (2001 + child 2002) and Profile 2 (3001) must stay separate
+            self.assertIn(2001, by_pid)
+            self.assertIn(3001, by_pid)
+            self.assertEqual([t["pid"] for t in by_pid[2001]["targets"]], [2001, 2002])
+            self.assertEqual([t["pid"] for t in by_pid[3001]["targets"]], [3001])
+            self.assertIn("--user-data-dir=/tmp/work", by_pid[2001]["cmdline"])
+            self.assertNotIn("secret123", by_pid[2001]["cmdline"])
+
+            # Independent Python scripts must NEVER share targets
+            self.assertIn(4001, by_pid)
+            self.assertIn(4002, by_pid)
+            self.assertEqual([t["pid"] for t in by_pid[4001]["targets"]], [4001])
+            self.assertEqual([t["pid"] for t in by_pid[4002]["targets"]], [4002])
+            self.assertIn("project_a/server.py", by_pid[4001]["cmdline"])
+            self.assertIn("project_b/worker.py", by_pid[4002]["cmdline"])
+
+            # Tight prefix match must not lump unrelated names like "codec-server" into VS Code
+            self.assertEqual(CM.normalize_app_group("codec-server"), "codec-server")
+            self.assertEqual(CM.normalize_app_group("code-insiders"), "VS Code")
 
     def test_live_stream_terminates_dummy_user_process_and_blocks_pid1(self) -> None:
         dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])

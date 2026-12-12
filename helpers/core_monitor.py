@@ -61,6 +61,7 @@ APP_GROUP_PREFIXES = (
     ("blender", "Blender"),
     ("gimp", "GIMP"),
     ("node", "Node.js"),
+    ("python3", "Python"),
     ("python", "Python"),
     ("cargo", "Cargo"),
     ("rustc", "rustc"),
@@ -638,9 +639,59 @@ def read_power(sys_root: str = "/sys") -> dict[str, Any]:
 def normalize_app_group(comm: str) -> str:
     low = comm.lower().strip()
     for prefix, label in APP_GROUP_PREFIXES:
-        if low == prefix or low.startswith(prefix + "-") or low.startswith(prefix + ".") or low.startswith(prefix):
+        if low == prefix or low.startswith(prefix + "-") or low.startswith(prefix + ".") or low.startswith(prefix + "_"):
             return label
     return clean_label(comm, 32) or "process"
+
+
+SECRET_ARG_RE = re.compile(r"(?i)(pass(word)?|token|secret|api[-_]?key|auth)=.+")
+NOISY_FLAG_PREFIXES = (
+    "--enable-features=",
+    "--disable-features=",
+    "--field-trial-handle=",
+    "--metrics-shmem-handle=",
+    "--shared-files=",
+    "--trace-process-track-uuid=",
+    "--variations-seed-version",
+    "--pseudonymization-salt-handle=",
+    "--gpu-preferences=",
+    "--crashpad-handler-pid=",
+    "--enable-crash-reporter",
+    "--change-stack-guard-on-fork=",
+    "--launch-time-ticks=",
+    "--ozone-platform",
+)
+
+
+def read_proc_cmdline_summary(proc_dir: str, max_len: int = 110) -> str:
+    try:
+        with open(os.path.join(proc_dir, "cmdline"), "rb") as f:
+            raw = f.read(2048)
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    raw_parts = [p.decode("utf-8", errors="replace").strip() for p in raw.split(b"\x00") if p]
+    if not raw_parts:
+        return ""
+    exe = os.path.basename(raw_parts[0]) or raw_parts[0]
+    kept: list[str] = [clean_label(exe, 40)]
+    for arg in raw_parts[1:12]:
+        if any(arg.startswith(pfx) for pfx in NOISY_FLAG_PREFIXES):
+            continue
+        if SECRET_ARG_RE.search(arg):
+            k = arg.split("=", 1)[0]
+            kept.append(clean_label(f"{k}=***", 32))
+            continue
+        cleaned = clean_label(arg, 48)
+        if cleaned:
+            kept.append(cleaned)
+        if sum(len(x) + 1 for x in kept) >= max_len:
+            break
+    summary = " ".join(kept).strip()
+    if len(summary) > max_len:
+        summary = summary[: max_len - 1] + "…"
+    return summary
 
 
 def read_proc_uid(proc_dir: str) -> int | None:
@@ -708,6 +759,7 @@ def read_proc_meta(proc_root: str, pid: int) -> dict[str, Any] | None:
     uid = read_proc_uid(proc_dir)
     exe_name = read_proc_exe_name(proc_dir)
     cmd0_name, has_cmdline = read_proc_cmd0_name(proc_dir)
+    cmdline = read_proc_cmdline_summary(proc_dir)
     cgroup = read_text(os.path.join(proc_dir, "cgroup"), 1024).strip()
 
     return {
@@ -721,6 +773,7 @@ def read_proc_meta(proc_root: str, pid: int) -> dict[str, Any] | None:
         "uid": uid,
         "exe_name": exe_name,
         "cmd0_name": cmd0_name,
+        "cmdline": cmdline,
         "has_cmdline": has_cmdline,
         "cgroup": cgroup,
     }
@@ -946,6 +999,35 @@ def collect_processes(
         raw_metas.append(meta)
 
     protected_tree = compute_protected_tree(ppid_map, name_map, self_pid)
+    meta_by_pid: dict[int, dict[str, Any]] = {m["pid"]: m for m in raw_metas}
+    prot_map: dict[int, tuple[bool, str]] = {
+        m["pid"]: classify_process_protection(m["pid"], m, my_uid, protected_tree)
+        for m in raw_metas
+    }
+
+    def find_instance_root(pid: int) -> int:
+        m = meta_by_pid.get(pid)
+        if m is None:
+            return pid
+        gname = normalize_app_group(m["comm"] or f"pid-{pid}")
+        cur = pid
+        seen = {cur}
+        for _ in range(16):
+            cur_meta = meta_by_pid.get(cur)
+            if cur_meta is None:
+                break
+            ppid = cur_meta["ppid"]
+            if ppid in seen or ppid not in meta_by_pid:
+                break
+            parent_meta = meta_by_pid[ppid]
+            parent_prot, _ = prot_map.get(ppid, (True, "critical"))
+            if parent_prot or parent_meta["uid"] != m["uid"]:
+                break
+            if normalize_app_group(parent_meta["comm"] or "") != gname:
+                break
+            seen.add(ppid)
+            cur = ppid
+        return cur
 
     items: list[dict[str, Any]] = []
     for meta in raw_metas:
@@ -962,13 +1044,16 @@ def collect_processes(
         if cpu_pct <= 0.0 and mem_bytes < 1024 * 1024:
             continue
 
-        is_protected, reason = classify_process_protection(pid, meta, my_uid, protected_tree)
+        is_protected, reason = prot_map[pid]
         comm = meta["comm"] or f"pid-{pid}"
         start_time = meta["start_time"]
+        root_pid = pid if is_protected else find_instance_root(pid)
         items.append({
             "pid": pid,
+            "rootPid": root_pid,
             "startTime": start_time,
             "name": comm,
+            "cmdline": meta.get("cmdline", ""),
             "group": normalize_app_group(comm),
             "cpuPercent": cpu_pct,
             "memBytes": mem_bytes,
@@ -981,15 +1066,23 @@ def collect_processes(
     by_cpu = sorted(items, key=lambda x: (-x["cpuPercent"], -x["memBytes"]))[:MAX_PROCESSES]
     by_mem = sorted(items, key=lambda x: (-x["memBytes"], -x["cpuPercent"]))[:MAX_PROCESSES]
 
-    grouped: dict[str, dict[str, Any]] = {}
+    # Group strictly by verified process-tree instance (group, rootPid) so unrelated
+    # same-name projects or separate browser profiles are never merged or killed together.
+    grouped: dict[tuple[str, int], dict[str, Any]] = {}
     for it in items:
         gname = it["group"]
-        g = grouped.get(gname)
+        root_pid = it["rootPid"]
+        gkey = (gname, root_pid)
+        g = grouped.get(gkey)
+        root_meta = meta_by_pid.get(root_pid)
+        root_cmd = (root_meta.get("cmdline", "") if root_meta else "") or it["cmdline"]
+        root_st = root_meta["start_time"] if root_meta else it["startTime"]
         if g is None:
-            grouped[gname] = {
-                "pid": it["pid"],
-                "startTime": it["startTime"],
+            grouped[gkey] = {
+                "pid": root_pid,
+                "startTime": root_st,
                 "name": gname,
+                "cmdline": root_cmd,
                 "cpuPercent": it["cpuPercent"],
                 "memBytes": it["memBytes"],
                 "count": 1,
@@ -1006,7 +1099,14 @@ def collect_processes(
                 g["killable"] = True
                 g["protectedReason"] = ""
 
-    for g in grouped.values():
+    # If the root itself was below the RSS/CPU threshold, include it in targets when killable
+    # so ending the app tree terminates the exact root instance cleanly.
+    for (_gname, root_pid), g in grouped.items():
+        if g["killable"] and root_pid in meta_by_pid:
+            root_prot, _ = prot_map.get(root_pid, (True, "critical"))
+            if not root_prot and not any(t["pid"] == root_pid for t in g["targets"]):
+                if len(g["targets"]) < MAX_KILL_TARGETS:
+                    g["targets"].append({"pid": root_pid, "startTime": meta_by_pid[root_pid]["start_time"]})
         g["targets"].sort(key=lambda t: t["pid"])
         if not g["targets"]:
             g["killable"] = False

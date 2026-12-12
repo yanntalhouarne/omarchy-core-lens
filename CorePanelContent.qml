@@ -134,6 +134,7 @@ Item {
     pendingKill = {
       name: String(proc.name || "process"),
       pid: Math.max(0, Math.floor(Number(proc.pid) || 0)),
+      cmdline: String(proc.cmdline || ""),
       count: targets.length,
       memBytes: Math.max(0, Number(proc.memBytes) || 0),
       isGroup: Boolean(groupProcesses && targets.length > 1),
@@ -1137,13 +1138,23 @@ Item {
                   var pk = popup.pendingKill
                   if (!pk) return ""
                   return pk.isGroup
-                    ? strings.t("proc.confirmTitleGroup").arg(pk.name).arg(pk.count)
+                    ? (strings.t("proc.confirmTitleGroup").arg(pk.name).arg(pk.count) + " · #" + pk.pid)
                     : strings.t("proc.confirmTitleSingle").arg(pk.name).arg(pk.pid)
                 }
                 color: popup.fg
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 font.bold: true
+              }
+
+              PlainText {
+                visible: Boolean(popup.pendingKill && popup.pendingKill.cmdline)
+                width: parent.width
+                elide: Text.ElideRight
+                text: popup.pendingKill ? popup.pendingKill.cmdline : ""
+                color: Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.82)
+                font.family: Style.font.family
+                font.pixelSize: Math.max(9, Style.font.caption - 1)
               }
 
               PlainText {
@@ -1293,8 +1304,7 @@ Item {
                   ? (popup.snapshot && popup.snapshot.ram.totalBytes > 0 ? Math.min(1, modelData.memBytes / popup.snapshot.ram.totalBytes) : 0)
                   : Math.min(1, modelData.cpuPercent / 100)
                 readonly property bool isArmed: popup.pendingKill !== null
-                  && popup.pendingKill.name === modelData.name
-                  && (popup.groupProcesses || popup.pendingKill.pid === modelData.pid)
+                  && popup.pendingKill.pid === modelData.pid
                 readonly property bool isHot: pHover.hovered || pidCopyBtn.hot || endProcBtn.hot || protectedBadge.hot || isArmed
 
                 width: procCol.width
@@ -1354,7 +1364,7 @@ Item {
                   }
 
                   PlainText {
-                    visible: !popup.groupProcesses
+                    visible: !popup.groupProcesses || pRow.modelData.count <= 1
                     text: "#" + pRow.modelData.pid
                     color: popup.muted
                     font.family: Style.font.family
