@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.yanntalhouarne.core-lens",
   "name": "CoreLens",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "Yann Talhouarne",
   "license": "MIT",
   "description": "Customizable bar system monitor: radial rings, sparklines, hairline meters, sensors & processes",
